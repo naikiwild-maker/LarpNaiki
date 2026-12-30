@@ -8,9 +8,9 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("LarpNaiki")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.1.3-pre")]
-[assembly: System.Reflection.AssemblyVersion("0.1.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.1.3.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.1.3-pre.2")]
+[assembly: System.Reflection.AssemblyVersion("0.1.3.2")]
+[assembly: System.Reflection.AssemblyFileVersion("0.1.3.2")]
 
 internal static class StartLarpNaiki
 {
@@ -98,8 +98,6 @@ internal static class StartLarpNaiki
             if (prepareOnly)
                 return 0;
 
-            if (args.Length == 0 && AutoUpdate.Begin(root)) return 0;
-
             var start = new ProcessStartInfo(launcher)
             {
                 WorkingDirectory = root,
@@ -112,7 +110,18 @@ internal static class StartLarpNaiki
 
             start.EnvironmentVariables["LARP_THIN_THREADS"] = "6";
             start.EnvironmentVariables["LARP_IN_WORLD_PIPELINE_WORKERS"] = "2";
-            using (Process.Start(start)) { }
+            using (var menu = AutoUpdate.Menu.Start(root))
+            {
+                if (menu == null && args.Length == 0 && AutoUpdate.Begin(root)) return 0;
+                using (var child = Process.Start(start))
+                {
+                    if (menu != null)
+                    {
+                        child.WaitForExit();
+                        menu.Complete();
+                    }
+                }
+            }
             return 0;
         }
         catch (Exception exception)

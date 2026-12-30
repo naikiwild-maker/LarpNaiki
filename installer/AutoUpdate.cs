@@ -7,14 +7,191 @@ using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 internal static class AutoUpdate
 {
     private const string Releases = "https://api.github.com/repos/naikiwild-maker/LarpNaiki/releases?per_page=30";
     private const string Download = "https://github.com/naikiwild-maker/LarpNaiki/releases/download/";
     private const long MaximumBytes = 512L * 1024 * 1024;
+    private const string Preferences = @"Software\LarpNaiki\Updates";
+
+    // Available only while the starter owns the launcher's process. Requests
+    // must come from the packaged WebView origin and cannot specify URLs or paths.
+    // Read-only discovery. Only the native import API can write saves.
+    internal static string LegacyData(string roaming)
+    {
+        if (String.IsNullOrWhiteSpace(roaming) || !Path.IsPathRooted(roaming)) return null;
+        string data = Path.Combine(roaming, "larp.naiki.serendipity", "data");
+        string saves = Path.Combine(data, "7952987A", "saves");
+        if (!Directory.Exists(saves)) return null;
+        foreach (var user in Directory.GetDirectories(saves))
+        foreach (var title in Directory.GetDirectories(user))
+        {
+            if (!Path.GetFileName(title).EndsWith("7952987a", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var slot in Directory.GetDirectories(title, "SARC*"))
+            {
+                if (!Regex.IsMatch(Path.GetFileName(slot), @"^SARC[0-9]{4}~[0-9a-fA-F]+$")) continue;
+                foreach (var version in Directory.GetDirectories(slot, "v*"))
+                {
+                    bool ok = true;
+                    foreach (var part in new[] {"0", "1", "blobs", "manifest"})
+                    {
+                        var f = new FileInfo(Path.Combine(version, part));
+                        if (!f.Exists || f.Length == 0) { ok = false; break; }
+                    }
+                    if (ok) return data;
+                }
+            }
+        }
+        return null;
+    }
+
+    internal sealed class Menu : IDisposable
+    {
+        private readonly HttpListener listener = new HttpListener();
+        private readonly Version installed = new Version(0, 1, 3);
+        private readonly string root;
+        private readonly object gate = new object();
+        private Release release;
+        private string preparedSetup;
+        private bool disposed;
+
+        private Menu(string root) { this.root = root; }
+
+        internal static Menu Start(string root)
+        {
+            if (!File.Exists(Path.Combine(root, ".larp-setup-fix1"))) return null;
+            var menu = new Menu(root);
+            menu.listener.Prefixes.Add("http://127.0.0.1:49371/");
+            try { menu.listener.Start(); }
+            catch (HttpListenerException) { menu.Dispose(); return null; }
+            Task.Run((Action)menu.Serve);
+            return menu;
+        }
+
+        private void Serve()
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext context;
+                try { context = listener.GetContext(); }
+                catch (HttpListenerException) { return; }
+                catch (ObjectDisposedException) { return; }
+                try { Respond(context); }
+                catch (IOException) { }
+                catch (HttpListenerException) { }
+                catch (ObjectDisposedException) { }
+                finally { context.Response.Close(); }
+            }
+        }
+
+        private void Respond(HttpListenerContext context)
+        {
+            var request = context.Request;
+            var response = context.Response;
+            string origin = request.Headers["Origin"];
+            if ((origin != "http://tauri.localhost" && origin != "https://tauri.localhost") ||
+                request.UserHostName != "127.0.0.1:49371")
+            {
+                response.StatusCode = 403;
+                return;
+            }
+            response.AddHeader("Access-Control-Allow-Origin", origin);
+            response.AddHeader("Vary", "Origin");
+            if (request.HttpMethod == "OPTIONS")
+            {
+                response.AddHeader("Access-Control-Allow-Methods", "GET, POST");
+                response.AddHeader("Access-Control-Allow-Headers", "X-LarpNaiki-Menu");
+                response.AddHeader("Access-Control-Allow-Private-Network", "true");
+                response.StatusCode = 204;
+                return;
+            }
+            if (request.Headers["X-LarpNaiki-Menu"] != "1" || request.HasEntityBody)
+            {
+                response.StatusCode = 403;
+                return;
+            }
+            object result;
+            try
+            {
+                string path = request.Url.AbsolutePath;
+                string legacy = null;
+                if (request.HttpMethod == "GET" && path == "/status") { }
+                else if (request.HttpMethod == "GET" && path == "/legacy-saves") legacy = LegacyData(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+                else if (request.HttpMethod != "POST") { response.StatusCode = 405; return; }
+                else if (path == "/check") release = Find(installed);
+                else if (path == "/auto/on" || path == "/auto/off")
+                {
+                    using (var key = Registry.CurrentUser.CreateSubKey(Preferences))
+                        key.SetValue("CheckAtStartup", path == "/auto/on" ? 1 : 0, RegistryValueKind.DWord);
+                }
+                else if (path == "/install") Prepare();
+                else if (path == "/cancel")
+                {
+                    lock (gate) { CleanSetup(preparedSetup); preparedSetup = null; }
+                }
+                else { response.StatusCode = 404; return; }
+                result = new { version = "0.1.3-pre.2", legacyData = legacy, auto = Automatic(), latest = release == null ? null : release.Version.ToString(3) };
+            }
+            catch (Exception ex)
+            {
+                response.StatusCode = 500;
+                result = new { error = ex.Message };
+            }
+            var json = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(result));
+            response.AddHeader("Cache-Control", "no-store");
+            response.ContentType = "application/json; charset=utf-8";
+            response.ContentLength64 = json.Length;
+            response.OutputStream.Write(json, 0, json.Length);
+        }
+
+        private void Prepare()
+        {
+            if (release == null) throw new IOException("Сначала проверь наличие обновлений.");
+            if (IsRunning("LarpNaiki")) throw new IOException("Закрой игру перед обновлением.");
+            string setup = DownloadSetup(release);
+            lock (gate)
+            {
+                if (disposed) { CleanSetup(setup); return; }
+                CleanSetup(preparedSetup);
+                preparedSetup = setup;
+            }
+        }
+
+        internal void Complete()
+        {
+            string setup;
+            lock (gate) { setup = preparedSetup; preparedSetup = null; }
+            if (setup == null) return;
+            try
+            {
+                if (Busy()) throw new IOException("Закрой игру и лаунчер перед обновлением.");
+                RunSetup(setup, root);
+            }
+            catch (Exception ex)
+            {
+                CleanSetup(setup);
+                MessageBox.Show(ex.Message, "Обновление LarpNaiki", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate) { disposed = true; CleanSetup(preparedSetup); preparedSetup = null; }
+            listener.Close();
+        }
+    }
+
+    private static bool Automatic()
+    {
+        using (var key = Registry.CurrentUser.OpenSubKey(Preferences))
+            return key == null || !object.Equals(key.GetValue("CheckAtStartup"), 0);
+    }
 
     internal sealed class Release
     {
@@ -94,22 +271,23 @@ internal static class AutoUpdate
         }
     }
 
+    private static bool IsRunning(string name)
+    {
+        var processes = Process.GetProcessesByName(name);
+        foreach (var process in processes) process.Dispose();
+        return processes.Length > 0;
+    }
+
     private static bool Busy()
     {
-        foreach (var name in new[] { "LarpNaiki-launcher", "LarpNaiki" })
-        {
-            var processes = Process.GetProcessesByName(name);
-            foreach (var process in processes) process.Dispose();
-            if (processes.Length > 0) return true;
-        }
-        return false;
+        return IsRunning("LarpNaiki-launcher") || IsRunning("LarpNaiki");
     }
 
     internal static bool Begin(string root)
     {
-        if (!File.Exists(Path.Combine(root, ".larp-setup-fix1")) || Busy()) return false;
+        if (!File.Exists(Path.Combine(root, ".larp-setup-fix1")) || !Automatic() || Busy()) return false;
         Release release;
-        try { release = Find(new Version(0, 1, 3)) /* pre sorts below stable 0.1.3.0 */; }
+        try { release = Find(new Version(0, 1, 3)); }
         catch (WebException) { return false; }
         catch (ArgumentException) { return false; }
         catch (IOException) { return false; }
@@ -119,6 +297,25 @@ internal static class AutoUpdate
             "Обновление LarpNaiki", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
             return false;
 
+        string setup = null;
+        try
+        {
+            setup = DownloadSetup(release);
+            if (Busy()) throw new IOException("Закрой игру и лаунчер перед обновлением.");
+            RunSetup(setup, root);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            CleanSetup(setup);
+            MessageBox.Show("Обновление не установлено. Лаунчер откроется в текущей версии.\n\n" + ex.Message,
+                "Обновление LarpNaiki", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+    }
+
+    private static string DownloadSetup(Release release)
+    {
         string folder = Path.Combine(Path.GetTempPath(), "LarpNaiki-update-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         string setup = Path.Combine(folder, "Setup.exe");
@@ -145,18 +342,32 @@ internal static class AutoUpdate
                 if (total != release.Size) throw new IOException("Обновление скачалось не полностью.");
             }
             Verify(setup, release.Digest);
-            string arguments = "/S /LARP_UPDATE /D=" + root.TrimEnd(Path.DirectorySeparatorChar);
-            using (Process.Start(new ProcessStartInfo(setup, arguments) { UseShellExecute = true, WorkingDirectory = folder })) { }
-            return true;
+            return setup;
         }
-        catch (Exception ex)
+        catch
         {
-            TryDelete(setup);
-            try { Directory.Delete(folder); } catch (IOException) { }
-            MessageBox.Show("Обновление не установлено. Лаунчер откроется в текущей версии.\n\n" + ex.Message,
-                "Обновление LarpNaiki", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return false;
+            CleanSetup(setup);
+            throw;
         }
+    }
+
+    private static void RunSetup(string setup, string root)
+    {
+        string arguments = "/S /LARP_UPDATE /D=" + root.TrimEnd(Path.DirectorySeparatorChar);
+        using (Process.Start(new ProcessStartInfo(setup, arguments)
+        {
+            UseShellExecute = true,
+            WorkingDirectory = Path.GetDirectoryName(setup)
+        })) { }
+    }
+
+    private static void CleanSetup(string setup)
+    {
+        if (setup == null) return;
+        TryDelete(setup);
+        try { Directory.Delete(Path.GetDirectoryName(setup)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static void Verify(string file, string expected)
