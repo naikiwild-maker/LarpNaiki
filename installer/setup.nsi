@@ -3,21 +3,21 @@
 !include x64.nsh
 !include FileFunc.nsh
 Var AutoUpdate
-Name "LarpNaiki 0.1.2"
-OutFile "LarpNaiki-Setup-0.1.2.exe"
+Name "LarpNaiki 0.1.3-pre"
+OutFile "LarpNaiki-Setup-0.1.3-pre.exe"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Larpnaiki"
 SetCompressor zlib
-BrandingText "LarpNaiki   /   0.1.2"
-VIProductVersion 0.1.2.0
+BrandingText "LarpNaiki   /   0.1.3-pre"
+VIProductVersion 0.1.3.0
 VIAddVersionKey ProductName "LarpNaiki"
 VIAddVersionKey FileDescription "LarpNaiki Setup"
-VIAddVersionKey FileVersion "0.1.2"
+VIAddVersionKey FileVersion "0.1.3-pre"
 VIAddVersionKey LegalCopyright "LarpNaiki contributors"
 !define MUI_ICON "payload\LarpNaiki.ico"
 !define MUI_UNICON "payload\LarpNaiki.ico"
 !define MUI_WELCOMEPAGE_TITLE "Установка LarpNaiki"
-!define MUI_WELCOMEPAGE_TEXT "Версия 0.1.2$\r$\n$\r$\nМастер установит лаунчер, ядро, шейдеры и бенчмарк VIrage для текущего пользователя.$\r$\n$\r$\nЗакройте лаунчер и игру. Для обновления оставьте выбранную папку. Папку Game укажите при первом запуске. Игра в комплект не входит."
+!define MUI_WELCOMEPAGE_TEXT "Версия 0.1.3-pre$\r$\n$\r$\nМастер установит лаунчер, ядро, шейдеры и бенчмарк VIrage для текущего пользователя.$\r$\n$\r$\nЗакройте лаунчер и игру. Для обновления оставьте выбранную папку. Папку Game укажите при первом запуске. Игра в комплект не входит."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -110,17 +110,21 @@ success:
   Delete "$SMPROGRAMS\LarpNaiki 0.1.1.lnk"
   Delete "$DESKTOP\LarpNaiki 0.1.1.lnk"
   Delete "$INSTDIR\source\LarpNaiki-0.1.1-src.zip"
+  StrCmp $0 "0.1.2" 0 +3
+  Delete "$SMPROGRAMS\LarpNaiki 0.1.2.lnk"
+  Delete "$DESKTOP\LarpNaiki 0.1.2.lnk"
+  Delete "$INSTDIR\source\LarpNaiki-0.1.2-src.zip"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "DisplayName" "LarpNaiki 0.1.2"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "DisplayVersion" "0.1.2"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "DisplayName" "LarpNaiki 0.1.3-pre"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "DisplayVersion" "0.1.3-pre"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "DisplayIcon" "$INSTDIR\StartLarpNaiki.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "NoRepair" 1
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "EstimatedSize" 140793
-  CreateShortcut "$SMPROGRAMS\LarpNaiki 0.1.2.lnk" "$INSTDIR\StartLarpNaiki.exe"
-  CreateShortcut "$DESKTOP\LarpNaiki 0.1.2.lnk" "$INSTDIR\StartLarpNaiki.exe"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "EstimatedSize" 140797
+  CreateShortcut "$SMPROGRAMS\LarpNaiki 0.1.3-pre.lnk" "$INSTDIR\StartLarpNaiki.exe"
+  CreateShortcut "$DESKTOP\LarpNaiki 0.1.3-pre.lnk" "$INSTDIR\StartLarpNaiki.exe"
   StrCmp $AutoUpdate 1 0 +2
   Exec '"$INSTDIR\StartLarpNaiki.exe" --skip-update'
 
@@ -131,8 +135,8 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarpnaikiFix1" "InstallLocation"
   StrCmp $0 $INSTDIR +2
   Abort
-  Delete "$SMPROGRAMS\LarpNaiki 0.1.2.lnk"
-  Delete "$DESKTOP\LarpNaiki 0.1.2.lnk"
+  Delete "$SMPROGRAMS\LarpNaiki 0.1.3-pre.lnk"
+  Delete "$DESKTOP\LarpNaiki 0.1.3-pre.lnk"
   !include remove-files.nsh
   IfFileExists "$INSTDIR\launcher-config.json" +2
   Delete "$INSTDIR\.larp-setup-fix1"

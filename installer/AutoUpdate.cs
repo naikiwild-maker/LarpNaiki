@@ -109,7 +109,7 @@ internal static class AutoUpdate
     {
         if (!File.Exists(Path.Combine(root, ".larp-setup-fix1")) || Busy()) return false;
         Release release;
-        try { release = Find(Assembly.GetExecutingAssembly().GetName().Version); }
+        try { release = Find(new Version(0, 1, 3)) /* pre sorts below stable 0.1.3.0 */; }
         catch (WebException) { return false; }
         catch (ArgumentException) { return false; }
         catch (IOException) { return false; }

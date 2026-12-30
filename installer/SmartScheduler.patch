@@ -1,0 +1,171 @@
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -47,6 +47,7 @@
+ use super::*;
+ use crate::host::{STREAM_TOPOLOGY, WorkerCpus};
+ use crate::perf_flags::default_on_flag;
++mod smart;
+ use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock};
+@@ -629,6 +630,9 @@
+         }
+         // Closed fronts will not record again until `begin()`; leave them empty
+         // instead of holding a warm 5 KiB chunk buffer idle on every closed list.
++        if !self.handed_any {
++            recording.smart_hint.store(smart::hint(recording.kind, &self.words), Relaxed);
++        }
+         let words = if self.closed {
+             std::mem::take(&mut self.words)
+         } else {
+@@ -697,6 +701,7 @@
+             // takes it ([`Recording::claim`], [`Batch::place`]).
+             let words = std::mem::take(&mut self.words);
+             let count = words.len() as u64;
++            recording.smart_hint.store(smart::hint(recording.kind, &words), Relaxed);
+             let mut inner = held(&recording.inner);
+             inner.chunks.push(words);
+             inner.advance_by(&recording.handed_words, count);
+@@ -1449,7 +1454,12 @@
+ // Copy and compute signals can unblock another queue. Preserve FIFO ties
+ // (and FIFO within each class when the size heuristic is disabled).
+ fn work_key(r: &Recording, by_size: bool) -> (bool, u64) {
+-    (r.kind != 0, if by_size { r.remaining_work() } else { 0 })
++    let score = if by_size {
++        let remaining = r.remaining_work();
++        let bonus = r.smart_hint.load(Relaxed) & 0xffff_ffff;
++        remaining.saturating_add(bonus.min(remaining / 2))
++    } else { 0 };
++    (r.kind != 0, score)
+ }
+ 
+ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<Arc<Recording>> {
+@@ -2471,6 +2481,7 @@
+     /// Command words handed over, and translated (finer-grained LPT estimate).
+     handed_words: AtomicU64,
+     translated_words: AtomicU64,
++    smart_hint: AtomicU64,
+     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
+     /// this recording (0 when none), for instant priority inheritance.
+     owner: AtomicU64,
+@@ -2614,6 +2625,7 @@
+             translated: AtomicU64::new(0),
+             handed_words: AtomicU64::new(0),
+             translated_words: AtomicU64::new(0),
++            smart_hint: AtomicU64::new(0),
+             owner: AtomicU64::new(0),
+             solo: AtomicBool::new(false),
+             planned: AtomicBool::new(false),
+@@ -3062,7 +3074,14 @@
+             }
+             // (A global table is read under [`reading`], at each draw.)
+             let start = tracing.then(trace::Start::now);
++            let key = (self.smart_hint.load(Relaxed) >> 32) as u32;
++            let measured = (key != 0).then(std::time::Instant::now);
+             let (calls, closed) = translate(back, &chunk, self);
++            if let Some(begin) = measured {
++                let elapsed = begin.elapsed();
++                self.smart_hint.store(0, Relaxed);
++                smart::record(key, chunk.len(), elapsed);
++            }
+             if let Some(start) = start {
+                 timing = Some(start.finish(calls, closed, worker));
+             }
+@@ -3356,6 +3375,7 @@
+         cap_16t = cap_16t(),
+         early_priority = early_priority(),
+         largest_first = by_size,
++        smart_scheduler = smart::enabled(),
+         early_large,
+         priority = prio_mode.label(),
+         priority_hold = priority_hold(),
+diff --git a/crates/larp-gpu/src/list/thin/smart.rs b/crates/larp-gpu/src/list/thin/smart.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/list/thin/smart.rs
+@@ -0,0 +1,84 @@
++// A hint for ordering translation only. No command data or addresses are retained.
++use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
++
++pub(super) fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| super::largest_first()
++        && super::default_on_flag(std::env::var("LARP_THIN_SMART_SCHEDULER").ok().as_deref()))
++}
++
++struct History {
++    classes: [AtomicU64; 32],
++    shapes: [AtomicU64; 2048],
++}
++static HISTORY: History = History::new();
++
++impl History {
++    const fn new() -> Self {
++        Self {
++            classes: [const { AtomicU64::new(0) }; 32],
++            shapes: [const { AtomicU64::new(0) }; 2048],
++        }
++    }
++
++    // One atomic snapshot: full tag, confidence count and ns/word.
++    // Drop contested samples instead of retrying on the translation path.
++    fn update(slot: &AtomicU64, tag: u32, cost: u32) {
++        let old = slot.load(Relaxed);
++        let mut count = 0u64;
++        let mut mean = cost;
++        if old >> 32 == tag as u64 {
++            count = (old >> 24) & 255;
++            let prior = old as u32 & 0xffffff;
++            if count != 0 {
++                let bounded = cost.clamp(prior / 2, prior * 2);
++                mean = (prior * 7 + bounded + 4) / 8;
++            }
++        }
++        let next = ((tag as u64) << 32) | ((count + 1).min(255) << 24) | mean as u64;
++        let _ = slot.compare_exchange(old, next, Relaxed, Relaxed);
++    }
++
++    fn learn(&self, key: u32, words: usize, ns: u64) {
++        if key == 0 || words == 0 || !(500..=500_000).contains(&ns) { return; }
++        let cost = (ns / words as u64).max(1) as u32;
++        Self::update(&self.classes[key as usize & 31], 0, cost);
++        Self::update(&self.shapes[index(key)], key, cost);
++    }
++
++    fn bonus(&self, key: u32, words: usize) -> u64 {
++        let shape = self.shapes[index(key)].load(Relaxed);
++        if shape >> 32 != key as u64 || (shape >> 24) & 255 < 12 { return 0; }
++        let class = self.classes[key as usize & 31].load(Relaxed);
++        if class >> 24 < 32 { return 0; }
++        let typical = (class & 0xffffff).max(1);
++        let cost = shape & 0xffffff;
++        if cost * 4 < typical * 5 { return 0; }
++        (words as u64 * (cost - typical) / typical).min(words as u64 / 2)
++    }
++}
++
++fn index(key: u32) -> usize {
++    (key.wrapping_mul(0x9e3779b9) >> 21) as usize
++}
++
++fn signature(kind: u32, words: &[u64]) -> u32 {
++    let class = kind.min(3) * 8 + (words.len().ilog2() - 5).min(7);
++    let mut hash = 2166136261u32;
++    for (op, args) in super::commands(words).take(8) {
++        hash = (hash ^ op as u32 ^ ((args.len() as u32) << 16)).wrapping_mul(16777619);
++    }
++    ((hash ^ hash.rotate_left(13)) & !31) | class | 0x80000000
++}
++
++// Only the first chunk is profiled. Freeze the bonus before publishing
++// the chunk, so concurrent learning cannot change the order mid-sort.
++pub(super) fn hint(kind: u32, words: &[u64]) -> u64 {
++    if !(32..=2048).contains(&words.len()) || !enabled() { return 0; }
++    let key = signature(kind, words);
++    (key as u64) << 32 | HISTORY.bonus(key, words.len())
++}
++
++pub(super) fn record(key: u32, words: usize, elapsed: std::time::Duration) {
++    HISTORY.learn(key, words, elapsed.as_nanos() as u64);
++}
