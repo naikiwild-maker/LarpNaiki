@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -37,11 +37,11 @@ internal static class AutoUpdate
                 !entry.TryGetValue("assets", out assets) || assets as object[] == null ||
                 !entry.ContainsKey("draft") || !object.Equals(entry["draft"], false)) continue;
             var tag = tagValue as string;
-            if (tag == null) continue;
-            var match = Regex.Match(tag, @"\Av(\d+)\.(\d+)\.(\d+)-pre\.(\d+)\z");
+            if (tag == null || !entry.ContainsKey("prerelease") || !object.Equals(entry["prerelease"], false)) continue;
+            var match = Regex.Match(tag, @"\Av(\d+)\.(\d+)\.(\d+)\z");
             Version version;
             if (!match.Success || !Version.TryParse(string.Join(".", match.Groups[1].Value, match.Groups[2].Value,
-                match.Groups[3].Value, match.Groups[4].Value), out version) ||
+                match.Groups[3].Value, "0"), out version) ||
                 version <= installed || (latest != null && version <= latest.Version)) continue;
 
             string name = "LarpNaiki-Setup-" + tag.Substring(1) + ".exe";
@@ -115,7 +115,7 @@ internal static class AutoUpdate
         catch (IOException) { return false; }
         catch (InvalidOperationException) { return false; }
         if (release == null) return false;
-        if (MessageBox.Show("Доступна новая сборка LarpNaiki (" + release.Version + "). Скачать и установить?",
+        if (MessageBox.Show("Доступна новая сборка LarpNaiki (" + release.Version.ToString(3) + "). Скачать и установить?",
             "Обновление LarpNaiki", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
             return false;
 
