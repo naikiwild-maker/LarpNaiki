@@ -1,4 +1,4 @@
-const monoUpdater = {base:"http://127.0.0.1:49371", version:"0.1.3-pre.2", checked:false,
+const monoUpdater = {base:"http://127.0.0.1:49371", version:"0.1.3-pre.3", checked:false,
  auto:true, connected:false, busy:false, downloading:false, latest:"", result:"", started:null};
 const monoUpdateText = (ru,en) => ne()==="ru" ? ru : en;
 function monoVersionMenu(){
@@ -114,7 +114,7 @@ function monoHome(){
  <div class="mono-hero">
  ${monoCoast()}
  <div class="mono-type">
- <div class="mono-version"><i></i>${ru?'ВЕРСИЯ':'VERSION'} 0.1.3-pre.2</div>
+ <div class="mono-version"><i></i>${ru?'ВЕРСИЯ':'VERSION'} 0.1.3-pre.3</div>
  <h1 dir="ltr">LarpNaiki</h1>
  <div class="mono-machine"><svg viewBox="0 0 24 24" width="19" height="19" stroke="currentColor" stroke-width="1.6" fill="none"><rect x="2" y="5" width="20" height="13" rx="2"/><circle cx="8" cy="11.5" r="3"/><path d="M14 9h5m-5 4h5M7 18v2h9"/></svg><span id="mono-gpu">${g(Ua(n.hardware?.gpu)||o("Graphics"))}</span></div>
  </div>

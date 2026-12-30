@@ -8,9 +8,9 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("LarpNaiki")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.1.3-pre.2")]
-[assembly: System.Reflection.AssemblyVersion("0.1.3.2")]
-[assembly: System.Reflection.AssemblyFileVersion("0.1.3.2")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.1.3-pre.3")]
+[assembly: System.Reflection.AssemblyVersion("0.1.3.3")]
+[assembly: System.Reflection.AssemblyFileVersion("0.1.3.3")]
 
 internal static class StartLarpNaiki
 {
