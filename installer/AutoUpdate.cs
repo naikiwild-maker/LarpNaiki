@@ -54,7 +54,7 @@ internal static class AutoUpdate
     internal sealed class Menu : IDisposable
     {
         private readonly HttpListener listener = new HttpListener();
-        private readonly Version installed = new Version(0, 1, 3);
+        private readonly Version installed = new Version(0, 1, 3, 5);
         private readonly string root;
         private readonly object gate = new object();
         private Release release;
@@ -136,7 +136,7 @@ internal static class AutoUpdate
                     lock (gate) { CleanSetup(preparedSetup); preparedSetup = null; }
                 }
                 else { response.StatusCode = 404; return; }
-                result = new { version = "0.1.3-pre.4", legacyData = legacy, auto = Automatic(), latest = release == null ? null : release.Version.ToString(3) };
+                result = new { version = "0.1.3.5", legacyData = legacy, auto = Automatic(), latest = release == null ? null : release.Version.ToString() };
             }
             catch (Exception ex)
             {
@@ -215,10 +215,10 @@ internal static class AutoUpdate
                 !entry.ContainsKey("draft") || !object.Equals(entry["draft"], false)) continue;
             var tag = tagValue as string;
             if (tag == null || !entry.ContainsKey("prerelease") || !object.Equals(entry["prerelease"], false)) continue;
-            var match = Regex.Match(tag, @"\Av(\d+)\.(\d+)\.(\d+)\z");
+            var match = Regex.Match(tag, @"\Av(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?\z");
             Version version;
             if (!match.Success || !Version.TryParse(string.Join(".", match.Groups[1].Value, match.Groups[2].Value,
-                match.Groups[3].Value, "0"), out version) ||
+                match.Groups[3].Value, match.Groups[4].Success ? match.Groups[4].Value : "0"), out version) ||
                 version <= installed || (latest != null && version <= latest.Version)) continue;
 
             string name = "LarpNaiki-Setup-" + tag.Substring(1) + ".exe";
@@ -287,13 +287,13 @@ internal static class AutoUpdate
     {
         if (!File.Exists(Path.Combine(root, ".larp-setup-fix1")) || !Automatic() || Busy()) return false;
         Release release;
-        try { release = Find(new Version(0, 1, 3)); }
+        try { release = Find(new Version(0, 1, 3, 5)); }
         catch (WebException) { return false; }
         catch (ArgumentException) { return false; }
         catch (IOException) { return false; }
         catch (InvalidOperationException) { return false; }
         if (release == null) return false;
-        if (MessageBox.Show("Доступна новая сборка LarpNaiki (" + release.Version.ToString(3) + "). Скачать и установить?",
+        if (MessageBox.Show("Доступна новая сборка LarpNaiki (" + release.Version.ToString() + "). Скачать и установить?",
             "Обновление LarpNaiki", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
             return false;
 

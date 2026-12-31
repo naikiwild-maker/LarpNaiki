@@ -1,0 +1,169 @@
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -6731,13 +6731,39 @@
+ /// a wipe costs at least one copy and a barrier.
+ const SNAPSHOT_WIPE_LEAST: usize = 4;
+ 
+-/// The byte range of each slab that `copies` fill, tails included. Slots are
++// Merge only contiguous payloads in both buffers. Keep the final tail,
++// and never cross a padding byte, allocation gap or resource boundary.
++fn snapshot_runs(mut copies: &[FedSnapshot]) -> impl Iterator<Item = FedSnapshot> + '_ {
++    std::iter::from_fn(move || {
++        let mut run = *copies.first()?;
++        copies = &copies[1..];
++        while let Some(next) = copies.first() {
++            if run.pad_len != 0 || run.copy_len == 0 || next.copy_len == 0
++                || run.slab_idx != next.slab_idx || run.src_idx != next.src_idx
++                || run.dst_offset.checked_add(run.copy_len) != Some(next.dst_offset)
++                || run.src_offset.checked_add(u64::from(run.copy_len)) != Some(next.src_offset)
++            {
++                break;
++            }
++            let Some(len) = run.copy_len.checked_add(next.copy_len) else { break };
++            run.copy_len = len;
++            run.pad_len = next.pad_len;
++            copies = &copies[1..];
++        }
++        Some(run)
++    })
++}
++
++/// Cover only the first through last zero tail of each padded slab. Slots are
+ /// handed out in order, so it holds this batch's slots and nothing older.
+ fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64); 4]> {
+     let mut spans = smallvec::SmallVec::<[(u32, u64, u64); 4]>::new();
+     for copy in copies {
+-        let from = u64::from(copy.dst_offset);
+-        let to = from + u64::from(copy.copy_len) + u64::from(copy.pad_len);
++        if copy.pad_len == 0 {
++            continue;
++        }
++        let from = u64::from(copy.dst_offset) + u64::from(copy.copy_len);
++        let to = from + u64::from(copy.pad_len);
+         match spans.iter_mut().rev().find(|s| s.0 == copy.slab_idx) {
+             Some(span) => {
+                 span.1 = span.1.min(from);
+@@ -6773,7 +6799,7 @@
+                 if wipe {
+                     self.wipe(list);
+                 }
+-                self.copies.iter().for_each(|copy| self.copy(list, copy, !wipe));
++                snapshot_runs(&self.copies).for_each(|copy| self.copy(list, &copy, !wipe));
+             });
+             return;
+         };
+@@ -6875,12 +6901,14 @@
+ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
+     uint idx = base_entry + gid.x;
+     if (idx >= entry_end) return;
+-    // source byte, destination byte, dwords to copy, dwords with the zeros behind them
+-    uint4 e = entries.Load4(idx * 16);
+-    for (uint i = gtid; i < e.w; i += 64) {
++    // Source byte, packed (padding dwords : 256-byte slot), payload dwords.
++    uint3 e = entries.Load3(idx * 12);
++    uint destination = (e.y & 65535u) << 8;
++    uint total = e.z + (e.y >> 16);
++    for (uint i = gtid; i < total; i += 64) {
+         uint v = 0;
+         if (i < e.z) v = src.Load(e.x + (i << 2));
+-        dst.Store(e.y + (i << 2), v);
++        dst.Store(destination + (i << 2), v);
+     }
+ }
+ "#;
+@@ -6899,16 +6927,19 @@
+     /// `None` if there is nothing for the pass or no room for its entries.
+     fn new(of: &FedSnapshots, room: impl FnOnce(u64) -> Option<(u64, *mut u8)>) -> Option<Self> {
+         let mut rest = Vec::new();
+-        let mut entries: Vec<(u64, [u32; 4])> = Vec::with_capacity(of.copies.len());
++        let mut entries: Vec<(u64, [u32; 3])> = Vec::with_capacity(of.copies.len());
+         for (i, c) in of.copies.iter().enumerate() {
+             let whole = (c.src_offset | u64::from(c.dst_offset | c.copy_len | c.pad_len)) & 3 == 0;
+             let end = c.src_offset.saturating_add(u64::from(c.copy_len));
+-            if !whole || end > u64::from(u32::MAX) {
++            if !whole || end > u64::from(u32::MAX) || c.dst_offset % 256 != 0
++                || c.dst_offset / 256 > 65535 || c.pad_len / 4 > 65535
++            {
+                 rest.push(i as u32);
+                 continue;
+             }
+             let source = if c.copy_len == 0 { u32::MAX } else { c.src_idx };
+-            let entry = [c.src_offset as u32, c.dst_offset, c.copy_len / 4, (c.copy_len + c.pad_len) / 4];
++            let packed = (c.dst_offset / 256) | ((c.pad_len / 4) << 16);
++            let entry = [c.src_offset as u32, packed, c.copy_len / 4];
+             entries.push((u64::from(source) << 32 | u64::from(c.slab_idx), entry));
+         }
+         if entries.is_empty() {
+@@ -6917,12 +6948,12 @@
+         if !entries.is_sorted_by_key(|e| e.0) {
+             entries.sort_by_key(|e| e.0);
+         }
+-        let (at, data) = room(entries.len() as u64 * 16)?;
++        let (at, data) = room((entries.len() as u64 * 12).next_multiple_of(16))?;
+         let mut groups = smallvec::SmallVec::<[(u32, u32, u32, u32); 4]>::new();
+         for (i, &(key, entry)) in entries.iter().enumerate() {
+             let (source, slab, i) = ((key >> 32) as u32, key as u32, i as u32);
+             // SAFETY: room for every entry, mapped and written by this call alone.
+-            unsafe { data.cast::<[u32; 4]>().add(i as usize).write(entry) };
++            unsafe { data.cast::<[u32; 3]>().add(i as usize).write(entry) };
+             match groups.last_mut() {
+                 Some(g) if (g.0, g.1) == (source, slab) => g.3 = i + 1,
+                 _ => groups.push((source, slab, i, i + 1)),
+@@ -27559,13 +27590,13 @@
+     }
+ 
+     #[test]
+-    fn a_wipe_covers_each_slabs_new_slots_and_no_older_ones() {
++    fn a_wipe_covers_only_the_span_of_required_tails() {
+         let slot = |slab_idx, dst_offset, copy_len, pad_len| FedSnapshot {
+             src_offset: 0, slab_idx, dst_offset, src_idx: 0, copy_len, pad_len,
+         };
+         // Slots before 512 of the first slab belong to an earlier batch.
+         let copies = [slot(0, 512, 13, 243), slot(0, 768, 256, 0), slot(1, 0, 0, 512), slot(1, 512, 300, 212)];
+-        assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 512, 1024), (1, 0, 1024)]);
++        assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 525, 768), (1, 0, 1024)]);
+         assert!(snapshot_spans(&[]).is_empty());
+     }
+ 
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -306,7 +306,7 @@
+         tune_allocator();
+         larp_gpu::on_allocator_purge(purge_allocator);
+     }
+-    larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
++    larp_gpu::overlay::set_version("0.1.3.5");
+     larp_core::logging::init();
+     struct LogFlushGuard;
+     impl Drop for LogFlushGuard {
+@@ -333,7 +333,7 @@
+     std::hint::black_box("LARPNAIKI-CPU:x86-64-v3;");
+     // Logs the whole marker so link-time optimisation cannot drop its text.
+     tracing::info!(
+-        version = env!("CARGO_PKG_VERSION"),
++        version = "0.1.3.5",
+         build = std::hint::black_box(BUILD_ID),
+         "LarpNaiki build"
+     );
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -1,7 +1,7 @@
+ [package]
+ name = "larp"
+ description = "LarpNaiki - Run an Xbox Series title natively on Windows"
+-version = "0.1.3-pre.4"
++version = "0.1.3+5"
+ edition.workspace = true
+ rust-version.workspace = true
+ license.workspace = true
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -241,7 +241,7 @@
+ 
+ [[package]]
+ name = "larp"
+-version = "0.1.3-pre.4"
++version = "0.1.3+5"
+ dependencies = [
+  "anyhow",
+  "blake3",
