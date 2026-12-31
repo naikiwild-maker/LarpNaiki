@@ -1,0 +1,695 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1023,6 +1023,24 @@
+     }
+ }
+ 
++#[inline]
++fn join_globals(a: Global, b: Global) -> Option<Global> {
++    if a.sync != b.sync {
++        return None;
++    }
++    let access = [merge_access(a.access[0], b.access[0])?, merge_access(a.access[1], b.access[1])?];
++    let candidate = Global { sync: a.sync, access };
++    candidate.global_takes().then_some(candidate)
++}
++
++#[inline]
++fn global_covers(a: Global, b: Global) -> bool {
++    sync_covers(a.sync[0], b.sync[0])
++        && sync_covers(a.sync[1], b.sync[1])
++        && access_covers(a.access[0], b.access[0])
++        && access_covers(a.access[1], b.access[1])
++}
++
+ /// [`dedup_globals`] with the merge and subsumption pass switched by
+ /// `merge_enabled` (the `LARP_BARRIER_MERGE` kill-switch). When it is
+ /// on, entries with identical sync masks first merge by unioning both
+@@ -1042,58 +1060,58 @@
+             kept.insert(0, FULL);
+             return;
+         }
+-        // 1. Merge entries with identical sync masks when neither uses
+-        //    `NO_ACCESS` and the combined access pair still satisfies
+-        //    `Global::global_takes()`.
+-        let mut merged = smallvec::SmallVec::<[Global; 8]>::with_capacity(kept.len());
+-        for &g in kept.iter() {
+-            if has_split(g) {
+-                merged.push(g);
+-                continue;
+-            }
+-            let mut combined = false;
+-            for prev in &mut merged {
+-                if has_split(*prev) {
+-                    continue;
++        // Two globals can be resolved without staging or a second scan.
++        // FULL has already been handled above. Keep split halves verbatim.
++        if kept.len() == 2 {
++            let (a, b) = (kept[0], kept[1]);
++            if has_split(a) || has_split(b) {
++                return;
++            }
++            if let Some(joined) = join_globals(a, b) {
++                kept[0] = joined;
++            } else if !global_covers(a, b) {
++                if !global_covers(b, a) {
++                    return;
+                 }
+-                if prev.sync == g.sync
+-                    && let (Some(a0), Some(a1)) =
+-                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+-                {
+-                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
+-                    if candidate.global_takes() {
+-                        *prev = candidate;
+-                        combined = true;
+-                        break;
++                kept[0] = b;
++            }
++            kept.truncate(1);
++            return;
++        }
++
++        // Stable in-place merge. The prefix contains exactly the entries
++        // produced so far, so writes never overwrite an unread element.
++        let mut write = 0;
++        'input: for read in 0..kept.len() {
++            let g = kept[read];
++            if !has_split(g) {
++                for prev in &mut kept[..write] {
++                    // Equal sync masks imply prev is also non-split.
++                    if let Some(joined) = join_globals(*prev, g) {
++                        *prev = joined;
++                        continue 'input;
+                     }
+                 }
+             }
+-            if !combined {
+-                merged.push(g);
+-            }
+-        }
+-        // 2. Drop entries covered on both sync and both access slots by
+-        //    another entry in the same call (mutually equivalent entries keep
+-        //    the earliest). Split entries are neither dropped nor coverers.
+-        let covers = |a: Global, b: Global| {
+-            sync_covers(a.sync[0], b.sync[0])
+-                && sync_covers(a.sync[1], b.sync[1])
+-                && access_covers(a.access[0], b.access[0])
+-                && access_covers(a.access[1], b.access[1])
+-        };
+-        kept.clear();
+-        for (i, &g) in merged.iter().enumerate() {
+-            let covered = !has_split(g)
+-                && merged.iter().enumerate().any(|(j, &other)| {
+-                    i != j
+-                        && !has_split(other)
+-                        && covers(other, g)
+-                        && !(i < j && covers(g, other))
+-                });
+-            if !covered {
+-                kept.push(g);
+-            }
+-        }
++            kept[write] = g;
++            write += 1;
++        }
++        kept.truncate(write);
++        if write <= 1 {
++            return;
++        }
++
++        // Evaluate coverage against the complete merged list before removing
++        // anything. A byte per entry replaces the temporary Global array.
++        let mut drop = smallvec::SmallVec::<[bool; 64]>::with_capacity(write);
++        for (i, &g) in kept.iter().enumerate() {
++            drop.push(!has_split(g) && (
++                kept[..i].iter().any(|&a| !has_split(a) && global_covers(a, g))
++                || kept[i + 1..].iter().any(|&a| !has_split(a) && global_covers(a, g) && !global_covers(g, a))
++            ));
++        }
++        let mut flags = drop.iter();
++        kept.retain(|_| !*flags.next().unwrap());
+         return;
+     }
+     if kept.len() <= 1 {
+@@ -1106,13 +1124,17 @@
+         kept.insert(0, FULL);
+         return;
+     }
+-    let mut write = 0;
+-    for read in 0..kept.len() {
++    // The first entry always survives. Check pairs together to reduce
++    // loop branches when looking for an exact match.
++    let mut write = 1;
++    for read in 1..kept.len() {
+         let g = kept[read];
+-        if !kept[..write].contains(&g) {
+-            kept[write] = g;
+-            write += 1;
+-        }
++        let mut pairs = kept[..write].chunks_exact(2);
++        if pairs.any(|p| (p[0] == g) | (p[1] == g)) || pairs.remainder().first() == Some(&g) {
++            continue;
++        }
++        kept[write] = g;
++        write += 1;
+     }
+     kept.truncate(write);
+ }
+diff --git a/crates/larp-gpu/src/host/copy_stream.rs b/crates/larp-gpu/src/host/copy_stream.rs
+--- a/crates/larp-gpu/src/host/copy_stream.rs
++++ b/crates/larp-gpu/src/host/copy_stream.rs
+@@ -13,6 +13,9 @@
+ 
+ pub(super) enum Plan {
+     Direct(usize),
++    Separate(usize),
++    Batched(usize),
++    Strided(usize, usize),
+     Spans(Vec<CopySpan>),
+ }
+ 
+@@ -51,49 +54,115 @@
+ }
+ 
+ /// The common case is grouped by destination, with increasing offsets.
++#[inline(always)]
+ fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+-    let mut previous = None;
++    // Check pairs so both end calculations are independent. Offsets and
++    // resource IDs are unsigned, so (0, 0) accepts every legal first start.
++    let mut previous = (0usize, 0u64);
++    let mut index = 0;
++    while n - index >= 2 {
++        let a = upload(index);
++        let b = upload(index + 1);
++        let Some(a_end) = a.at.checked_add(a.len) else { return false };
++        let Some(b_end) = b.at.checked_add(b.len) else { return false };
++        if a.len == 0 || b.len == 0 || (a.to, a.at) < previous || (b.to, b.at) < (a.to, a_end) {
++            return false;
++        }
++        previous = (b.to, b_end);
++        index += 2;
++    }
++    if index < n {
++        let c = upload(index);
++        return c.len != 0 && c.at.checked_add(c.len).is_some() && (c.to, c.at) >= previous;
++    }
++    true
++}
++
++const LANES: usize = 8;
++
++/// Validate monotonically disjoint writes for each destination. Return
++/// a nonzero stride only if the destination cycle holds for the whole call.
++
++fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> Option<usize> {
++    let mut ends = [(0usize, 0u64); LANES];
++    let mut used = 0;
++    let mut cursor = 0;
++    let mut cyclic = true;
+     for index in 0..n {
+         let c = upload(index);
+-        let Some(end) = c.at.checked_add(c.len) else { return false };
+-        if c.len == 0 || previous.is_some_and(|(to, end)| c.to < to || (c.to == to && c.at < end)) {
+-            return false;
+-        }
+-        previous = Some((c.to, end));
+-    }
+-    true
+-}
+-
+-/// Also accept interleaved uploads when each destination is ordered on its
+-/// own. Keep the number of comparisons per upload bounded.
+-fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+-    let mut ends = [(0usize, 0u64); 8];
++        let end = c.at.checked_add(c.len)?;
++        if c.len == 0 {
++            return None;
++        }
++        // A round-robin stream usually visits the next lane. Always
++        // check the identity before using this hint.
++        let lane = if cursor < used && ends[cursor].0 == c.to {
++            cursor
++        } else if let Some(i) = ends[..used].iter().position(|(to, _)| *to == c.to) {
++            cyclic = false;
++            i
++        } else {
++            if used == LANES {
++                return None;
++            }
++            cyclic &= index == used;
++            ends[used].0 = c.to;
++            used += 1;
++            used - 1
++        };
++        if c.at < ends[lane].1 {
++            return None;
++        }
++        ends[lane].1 = end;
++        cursor = if lane + 1 == used { 0 } else { lane + 1 };
++    }
++    Some(if cyclic { used } else { 0 })
++}
++
++// Probe a bounded prefix. Do not pay a second destination lookup per
++// upload for a shared source with gaps. Missing a later opportunity only
++// affects batching, never the bytes copied. Validation still covers all n.
++fn batch_candidate(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
++    let mut previous = [(0usize, 0usize); LANES];
+     let mut used = 0;
+-    for index in 0..n {
+-        let c = upload(index);
+-        let Some(end) = c.at.checked_add(c.len) else { return false };
+-        if c.len == 0 {
+-            return false;
+-        }
+-        if let Some((_, last)) = ends[..used].iter_mut().find(|(to, _)| *to == c.to) {
+-            if c.at < *last {
+-                return false;
+-            }
+-            *last = end;
++    for i in 0..n.min(32) {
++        let c = upload(i);
++        if let Some((_, last)) = previous[..used].iter_mut().find(|(to, _)| *to == c.to) {
++            if *last + 1 != i && joined_len(&upload(*last), &c).is_some() {
++                return true;
++            }
++            *last = i;
+         } else {
+-            if used == ends.len() {
+-                return false;
+-            }
+-            ends[used] = (c.to, end);
++            previous[used] = (c.to, i);
+             used += 1;
+         }
+     }
+-    true
++    false
+ }
+ 
+ pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
+-    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) {
++    if linear(n, &upload) {
+         Plan::Direct(n)
++    } else if n >= 16 && let Some(stride) = interleaved(n, &upload) {
++        if n <= 128 && stride > 1 {
++            // Short cyclic drains fit in cache. Scan one destination at a
++            // time, with no pending array or per-copy destination lookup.
++            if joined_len(&upload(0), &upload(stride)).is_some()
++                || (2 * stride < n && joined_len(&upload(stride), &upload(2 * stride)).is_some())
++            {
++                Plan::Strided(n, stride)
++            } else {
++                Plan::Direct(n)
++            }
++        } else if batch_candidate(n, &upload) {
++            Plan::Batched(n)
++        } else if stride > 1 {
++            // Validated cyclic destinations guarantee every adjacent pair
++            // has different targets. No adjacent fold can succeed.
++            Plan::Separate(n)
++        } else {
++            Plan::Direct(n)
++        }
+     } else {
+         Plan::Spans(copy_spans((0..n).map(|i| {
+             let c = upload(i);
+@@ -105,7 +174,7 @@
+ impl Plan {
+     pub(super) fn is_empty(&self) -> bool {
+         match self {
+-            Self::Direct(n) => *n == 0,
++            Self::Direct(n) | Self::Separate(n) | Self::Batched(n) | Self::Strided(n, _) => *n == 0,
+             Self::Spans(spans) => spans.is_empty(),
+         }
+     }
+@@ -117,10 +186,21 @@
+         copy: impl FnMut(usize, u64, u64, u64),
+     ) {
+         match self {
+-            Self::Direct(n) => emit(
+-                (0..*n).map(|i| (i, upload(i))),
+-                copy,
+-            ),
++            Self::Strided(n, stride) => {
++                let mut copy = copy;
++                for lane in 0..*stride {
++                    emit((lane..*n).step_by(*stride).map(|i| (i, upload(i))), &mut copy);
++                }
++            }
++            Self::Batched(n) => emit_batched(*n, upload, copy),
++            Self::Separate(n) => {
++                let mut copy = copy;
++                for i in 0..*n {
++                    let c = upload(i);
++                    copy(i, c.at, c.offset, c.len);
++                }
++            }
++            Self::Direct(n) => emit_direct(*n, upload, copy),
+             Self::Spans(spans) => emit(
+                 spans.iter().map(|span| {
+                     let mut c = upload(span.copy);
+@@ -132,6 +212,68 @@
+                 copy,
+             ),
+         }
++    }
++}
++
++// Direct plans already validated every destination end. Track the end
++// of the previous upload rather than recomputing it from the growing run.
++fn emit_direct(n: usize, upload: impl Fn(usize) -> Upload, mut copy: impl FnMut(usize, u64, u64, u64)) {
++    if n == 0 {
++        return;
++    }
++    let mut first = 0;
++    let mut start = upload(0);
++    let mut end = start.at + start.len;
++    for i in 1..n {
++        let c = upload(i);
++        let next_end = c.at + c.len;
++        if c.at != end || c.to != start.to || c.from != start.from || c.class != start.class
++            || start.offset.checked_add(end - start.at) != Some(c.offset)
++        {
++            copy(first, start.at, start.offset, end - start.at);
++            first = i;
++            start = c;
++        }
++        end = next_end;
++    }
++    copy(first, start.at, start.offset, end - start.at);
++}
++
++#[inline]
++fn joined_len(a: &Upload, b: &Upload) -> Option<u64> {
++    if (a.to, a.from, a.class) == (b.to, b.from, b.class)
++        && a.at.checked_add(a.len) == Some(b.at)
++        && a.offset.checked_add(a.len) == Some(b.offset)
++    {
++        a.len.checked_add(b.len)
++    } else {
++        None
++    }
++}
++
++/// As in copy_spans, the sources are immutable and separate from the
++/// destinations. The prelude splits read/write dependencies before prepare.
++/// Only reorder disjoint writes within this drain, never across submissions.
++fn emit_batched(n: usize, upload: impl Fn(usize) -> Upload, mut copy: impl FnMut(usize, u64, u64, u64)) {
++    let mut pending: [Option<(usize, Upload)>; LANES] = [const { None }; LANES];
++    let mut used = 0;
++    for index in 0..n {
++        let next = upload(index);
++        if let Some((first, current)) = pending[..used].iter_mut().flatten().find(|(_, c)| c.to == next.to) {
++            if let Some(len) = joined_len(current, &next) {
++                current.len = len;
++            } else {
++                copy(*first, current.at, current.offset, current.len);
++                *first = index;
++                *current = next;
++            }
++        } else {
++            pending[used] = Some((index, next));
++            used += 1;
++        }
++    }
++    for (first, current) in pending.into_iter().take(used).flatten() {
++        copy(first, current.at, current.offset, current.len);
+     }
+ }
+ 
+@@ -206,3 +348,77 @@
+         assert_eq!(sent, [(12, 24, 48, 2), (14, 26, 56, 4)]);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn stripes_stop_at_source_gaps_and_class_changes() {
++    let load = |i: usize| {
++        let at = (i / 2 * 4) as u64;
++        Upload { to: i % 2, from: 10 + i % 2, at, offset: at + if i < 8 { 0 } else { 4 },
++            len: 4, class: usize::from(i >= 12) }
++    };
++    let mut sent = Vec::new();
++    prepare(16, load).emit(load, |i, at, offset, len| sent.push((i, at, offset, len)));
++    sent.sort_unstable();
++    assert_eq!(sent, [(0,0,0,16),(1,0,0,16),(8,16,20,8),(9,16,20,8),(12,24,28,8),(13,24,28,8)]);
++}
++
++#[cfg(test)]
++#[test]
++fn irregular_drain_keeps_every_destination() {
++    let load = |i: usize| {
++        let lane = [0, 1, 0, 2][i % 4];
++        let k = if lane == 0 { i / 2 } else { i / 4 };
++        Upload { to: lane, from: 10 + lane, at: k as u64, offset: k as u64, len: 1, class: 0 }
++    };
++    let plan = prepare(24, load);
++    assert!(matches!(plan, Plan::Batched(24)));
++    let mut sent = Vec::new();
++    plan.emit(load, |i, at, offset, len| sent.push((i, at, offset, len)));
++    sent.sort_unstable();
++    assert_eq!(sent, [(0, 0, 0, 12), (1, 0, 0, 6), (3, 0, 0, 6)]);
++}
++
++#[cfg(test)]
++#[test]
++fn direct_boundaries_and_tail() {
++    for n in 0..=17 {
++        for bad in 0..=n {
++            for mode in 0..3 {
++                let info = |i: usize| {
++                    let mut c = Upload { to: 0, from: 1, at: i as u64, offset: i as u64, len: 1, class: 0 };
++                    if i == bad {
++                        match mode {
++                            0 => c.len = 0,
++                            1 => c.at = u64::MAX,
++                            _ => c.at = c.at.saturating_sub(1),
++                        }
++                    }
++                    c
++                };
++                assert_eq!(linear(n, &info), bad == n || (mode == 2 && bad == 0));
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn cyclic_gaps_and_late_pattern_change() {
++    let load = |i: usize| Upload {
++        to: i % 4, from: 10, at: (i / 4) as u64, offset: i as u64, len: 1, class: 0,
++    };
++    assert!(matches!(prepare(132, load), Plan::Separate(132)));
++    let changed = |i: usize| {
++        let mut c = load(i);
++        if i == 131 {
++            c.to = 2;
++            c.at += 1;
++        }
++        c
++    };
++    assert!(!matches!(prepare(132, changed), Plan::Separate(_)));
++    let mut actual = Vec::new();
++    prepare(132, changed).emit(changed, |i, at, offset, len| actual.push((i, at, offset, len)));
++    assert_eq!(actual.last(), Some(&(130, 32, 130, 2)));
++}
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -21,7 +21,6 @@
+ 
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+-use std::collections::hash_map::Entry;
+ use std::mem::offset_of;
+ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+@@ -135,8 +134,10 @@
+     }
+ }
+ 
++mod registry;
++
+ /// Every container seen, by full content hash.
+-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
++static SHADERS: registry::Registry<Shader, 32> = registry::Registry::new();
+ 
+ /// For the memory lines: containers kept and their bytes, translations
+ /// kept and the bytes of their host code. None of them is ever let go.
+@@ -188,10 +189,7 @@
+     if !shed_dxil_enabled() {
+         return;
+     }
+-    let snapshot: Vec<Arc<Shader>> = {
+-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+-    };
++    let snapshot = SHADERS.snapshot();
+     let mut count = 0u64;
+     let mut freed = 0u64;
+     for s in &snapshot {
+@@ -217,31 +215,24 @@
+ 
+ /// Replay has already hashed the full container when indexing the file.
+ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
+-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+-    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+-        // On a hit the guard drops before the unused replay bytes are freed.
+-        Entry::Occupied(entry) => Arc::clone(entry.get()),
+-        Entry::Vacant(entry) => {
+-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+-            let shader = Arc::new(Shader {
+-                stage,
+-                hash: full.to_hex()[..16].to_owned(),
+-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+-                container: bytes.into_owned(),
+-                builder_spilled: OnceLock::new(),
+-                translated: OnceLock::new(),
+-                compile_started: CompileState {
+-                    translation: Published::new(hot_flags_cache()),
+-                    ..Default::default()
+-                },
+-                unreplaced: OnceLock::new(),
+-                quad: OnceLock::new(),
+-            });
+-            entry.insert(Arc::clone(&shader));
+-            shader
+-        }
+-    }
++    SHADERS.get_or_insert(*full.as_bytes(), || {
++        KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
++        Arc::new(Shader {
++            stage,
++            hash: full.to_hex()[..16].to_owned(),
++            cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
++            container: bytes.into_owned(),
++            builder_spilled: OnceLock::new(),
++            translated: OnceLock::new(),
++            compile_started: CompileState {
++                translation: Published::new(hot_flags_cache()),
++                ..Default::default()
++            },
++            unreplaced: OnceLock::new(),
++            quad: OnceLock::new(),
++        })
++    })
+ }
+ 
+ /// Opt-in specialization of the *native* translation. The v0.7.2 source
+diff --git a/crates/larp-gpu/src/pipeline/evidence.rs b/crates/larp-gpu/src/pipeline/evidence.rs
+--- a/crates/larp-gpu/src/pipeline/evidence.rs
++++ b/crates/larp-gpu/src/pipeline/evidence.rs
+@@ -164,12 +164,7 @@
+         };
+         // A warm manifest can skip the entire creation. Probe a real entry
+         // from the shared startup containers, outside the registry lock.
+-        let shaders: Vec<_> = super::SHADERS
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .iter()
+-            .flat_map(|map| map.values().cloned())
+-            .collect();
++        let shaders = super::SHADERS.snapshot();
+         for shader in shaders {
+             if let Some((digest, dxil)) = profile.read(&shader.container) {
+                 let verified = self.verify_fallback(&shader.container, digest, &dxil);
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -547,10 +547,7 @@
+     let Some(_shedding) = lock_shedding() else {
+         return 0;
+     };
+-    let snapshot: Vec<Arc<Shader>> = {
+-        let guard = super::SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+-    };
++    let snapshot = super::SHADERS.snapshot();
+     startup_walk(&snapshot, asked, bulk_building(), |s| {
+         let mut freed = 0u64;
+         for quad in [false, true] {
+diff --git a/crates/larp-gpu/src/pipeline/registry.rs b/crates/larp-gpu/src/pipeline/registry.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/registry.rs
+@@ -0,0 +1,48 @@
++//! Shard by the first byte of the already uniform BLAKE3 key.
++//! The complete digest remains the identity. Separate adjacent lock words.
++use std::collections::{HashMap, hash_map::Entry};
++use std::sync::{Arc, Mutex};
++
++type Key = [u8; 32];
++
++#[repr(align(64))]
++struct Shard<T>(Mutex<Option<HashMap<Key, Arc<T>>>>);
++
++pub(super) struct Registry<T, const N: usize>([Shard<T>; N]);
++
++impl<T, const N: usize> Registry<T, N> {
++    pub(super) const fn new() -> Self {
++        assert!(N.is_power_of_two() && N <= 256);
++        Self([const { Shard(Mutex::new(None)) }; N])
++    }
++
++    /// The constructor runs once per key and must not re-enter this registry.
++    pub(super) fn get_or_insert(&self, key: Key, create: impl FnOnce() -> Arc<T>) -> Arc<T> {
++        let shard = &self.0[key[0] as usize & (N - 1)];
++        let mut guard = shard.0.lock().unwrap_or_else(|e| e.into_inner());
++        match guard.get_or_insert_with(HashMap::new).entry(key) {
++            Entry::Occupied(entry) => Arc::clone(entry.get()),
++            Entry::Vacant(entry) => {
++                let value = create();
++                entry.insert(Arc::clone(&value));
++                value
++            }
++        }
++        // On a hit, the unused constructor (including owned replay data)
++        // is dropped after the guard.
++    }
++
++    /// Preserve the original point-in-time view. Only snapshots take more
++    /// than one lock, always in ascending order. No shader work under them.
++    pub(super) fn snapshot(&self) -> Vec<Arc<T>> {
++        let guards = self.0.each_ref().map(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()));
++        let mut result = Vec::with_capacity(guards.iter().filter_map(|g| g.as_ref()).map(HashMap::len).sum());
++        for guard in &guards {
++            if let Some(map) = guard.as_ref() {
++                result.extend(map.values().cloned());
++            }
++        }
++        result
++    }
++}
++
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -1,7 +1,7 @@
+ [package]
+ name = "larp"
+ description = "LarpNaiki - Run an Xbox Series title natively on Windows"
+-version = "0.1.1-pre"
++version = "0.1.3-pre.4"
+ edition.workspace = true
+ rust-version.workspace = true
+ license.workspace = true
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -241,7 +241,7 @@
+ 
+ [[package]]
+ name = "larp"
+-version = "0.1.1-pre"
++version = "0.1.3-pre.4"
+ dependencies = [
+  "anyhow",
+  "blake3",

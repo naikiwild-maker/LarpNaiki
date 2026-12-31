@@ -136,7 +136,7 @@ internal static class AutoUpdate
                     lock (gate) { CleanSetup(preparedSetup); preparedSetup = null; }
                 }
                 else { response.StatusCode = 404; return; }
-                result = new { version = "0.1.3-pre.3", legacyData = legacy, auto = Automatic(), latest = release == null ? null : release.Version.ToString(3) };
+                result = new { version = "0.1.3-pre.4", legacyData = legacy, auto = Automatic(), latest = release == null ? null : release.Version.ToString(3) };
             }
             catch (Exception ex)
             {
